@@ -7,6 +7,7 @@ Conventions (taken from the organisers' starter code): positions are world
 x, y in metres; yaw is in radians; a positive heading error (target to the
 counter-clockwise side of the car's heading) needs a NEGATIVE steer command.
 """
+import hashlib
 import math
 from typing import Dict, Optional, Tuple
 
@@ -142,7 +143,25 @@ DEFAULT_PARAMS = {
     "mpc_track_m": 0.0,             # front track: the inner wheel takes the full angle, the outer one less (1.42 m)
     "mpc_use_accel": 0.0,           # 0..1: share of the measured forward acceleration carried through the prediction (braking zones)
     "mpc_brake_grip": 0.0,          # m/s^2: when positive, the model's peak grip shrinks under measured braking, peak x sqrt(1 - (decel / this)^2)
-    "mpc_yaw_rate_lead": 0.0,       # 0..1: the differenced yaw rate is half a step old; extrapolate it by this share of its last change
+    # Slow integral of the sideways distance from the line (steer_mode 2): mpc_integral rad of wheel per metre
+    # second, forgotten with time constant mpc_integral_leak_s, at most mpc_integral_max rad, above
+    # mpc_integral_min_speed. It removes the steady offset the model leaves in long corners. 0 = off.
+    "mpc_integral": 0.0,
+    "mpc_integral_leak_s": 3.0,
+    "mpc_integral_max": 0.01,
+    "mpc_integral_min_speed": 20.0,
+    "mpc_yaw_rate_lead": 0.0,
+    # Steering settings by place: mpc_local = ((from, to, ((name, value), ...)), ...), distances along the line;
+    # the first stretch containing the car's position wins, elsewhere mpc_global applies (same form, all
+    # places). Empty = DEFAULT_PARAMS everywhere. Used to change the model (e.g. mpc_cr) except where a line
+    # relies on the old tracking.
+    # Once the model's tyres saturate (slides beyond about 28 degrees) the correction's denominator collapses and
+    # the correction explodes (the crashes of runs 309 and P3-097a). mpc_regular_abs adds a fixed amount to the
+    # denominator and mpc_correction_clip limits the correction (rad of wheel); 0 = off.
+    "mpc_regular_abs": 0.0,
+    "mpc_correction_clip": 0.0,
+    "mpc_global": (),
+    "mpc_local": (),       # 0..1: the differenced yaw rate is half a step old; extrapolate it by this share of its last change
     # ---- Braking to a point (OFF while brake_points is empty) ----
     # Each entry is (distance along the line in metres, speed in m/s): the car must pass that point at that
     # speed with the brake already released. Before each point the driver computes the latest speed curve
@@ -159,6 +178,60 @@ DEFAULT_PARAMS = {
     # curve wherever the limits below allow its deceleration; where they do not, the envelope brakes
     # earlier. For plans whose corner speeds the car can really hold (the planner's tyre-model lines).
     "bp_follow_plan": 0,
+    # Settings for single zones: ((from, to, ((name, value), ...)), ...) with from/to distances along the
+    # line. A plan-following zone whose slowest point lies inside a stretch is built with those bp_
+    # settings (usage, slide limit, ...) and driven with them (leads, gains). Empty = the same everywhere.
+    "bp_zone_local": (),
+    # bp_substep 1: the brake trigger is predicted one control step ahead. If the speed will meet the
+    # envelope before the next step, braking starts now, its first command scaled by the share of the
+    # step that lies after the crossing (so on average it starts when it should, not up to a step late).
+    "bp_substep": 0,
+    # Grip check (bp_gc_): on the first lap the car's slide angle (between its heading and its direction of
+    # travel) is recorded wherever it turns at bp_gc_min_lat (m/s^2) or more inside each of bp_gc_windows (distances
+    # along the line). Once, at bp_gc_decide_s (a straight), the median of each window is taken; if every window
+    # has bp_gc_min_samples and the score is below bp_gc_slide_deg, the rest of the race uses
+    # bp_gc_fast_local in place of bp_zone_local. Less grip makes the car slide more, so it keeps the reserve.
+    # A respawn after the decision (the car back on the first lap) ends the fast settings for good.
+    "bp_gc_windows": (),
+    "bp_gc_min_lat": 20.0,
+    "bp_gc_min_samples": 10,
+    "bp_gc_slide_deg": 12.8,
+    "bp_gc_decide_s": 5800.0,
+    "bp_gc_fast_local": (),
+    # The slide a car shows depends on the line, so the threshold is per line: ((fingerprint, threshold_deg), ...)
+    # where fingerprint = line_fingerprint(x, y) of the exact line. When this is set and no entry matches, the
+    # car never takes the fast settings (a threshold calibrated on one line must not be used on another).
+    "bp_gc_lines": (),
+    # A second speed plan for the fast settings: one speed per line point (submission.py fills it from the
+    # "v_fast" array of raceline.npz). Once the grip check has chosen the fast settings, the target speeds and the
+    # braking envelopes follow this plan instead of the line's own speeds. Empty = keep the line's speeds.
+    "bp_gc_fast_v": (),
+    # Statistic of each window: "median" (of samples turning at bp_gc_min_lat or more) or "p95" (95th percentile
+    # of all samples at bp_gc_min_speed or more; steadier on the L19-family line).
+    "bp_gc_stat": "median",
+    "bp_gc_min_speed": 20.0,
+    # Hand brake on straights (bp_hb 1; owner's ruling 6 Dec 2026). Where the line is straight (sideways
+    # acceleration under bp_hb_lat) from here to bp_hb_look_s of travel ahead, and the car is at bp_hb_min_speed or
+    # more, braking is done with the hand brake, the brake pedal at bp_hb_brake and the throttle closed: it builds
+    # at once and reaches bp_hb_decel (real probe: 22.3 m/s2 at 70 m/s). There the envelope uses that braking
+    # (times bp_usage), may lie above the plan, and the brake starts bp_hb_lead_on_s ahead. The hand brake is only
+    # held while the car itself turns at under bp_hb_lat and the law asks for at least bp_hb_min_decel.
+    "bp_hb": 0,
+    "bp_hb_lat": 3.0,
+    "bp_hb_look_s": 0.4,
+    "bp_hb_min_speed": 30.0,
+    "bp_hb_brake": 0.6,
+    "bp_hb_v": (35.0, 50.0, 70.0),
+    "bp_hb_decel": (16.5, 19.5, 22.3),
+    "bp_hb_lead_on_s": 0.10,
+    "bp_hb_min_decel": 15.0,
+    # The plan's own hand-brake flags, one per line point (submission.py fills this from the "hand" array of
+    # raceline.npz when the file has one). When present they replace the straightness rule above: a point
+    # is a hand-brake point where its flag is 1 (bp_hb need not be set). The car then still vetoes the hand
+    # brake while its own sideways acceleration is bp_hb_veto_lat or more or its slide is bp_hb_veto_slide_deg or more.
+    "bp_hb_flags": (),
+    "bp_hb_veto_lat": 4.0,
+    "bp_hb_veto_slide_deg": 3.0,
     "bp_plan_min_drop": 2.0,        # m/s
     "bp_plan_margin": 5.0,          # the zone starts where the envelope is this far above the plan (m/s)
     "bp_usage": 0.92,               # share of the allowed braking the envelope uses (the rest is for corrections)
@@ -472,6 +545,7 @@ def plan_envelopes(line_v, line_s, curvature, params, is_open=False):
     n = len(line_s)
     total = float(line_s[-1] + (line_s[1] - line_s[0]))
     zones = []
+    shared = params
     i = 0
     while i < n - 1:
         if line_v[i + 1] >= line_v[i] - 1e-6:
@@ -483,10 +557,18 @@ def plan_envelopes(line_v, line_s, curvature, params, is_open=False):
             if line_v[j] < line_v[low] - 1e-6:
                 low = j
         i = low + 1
+        params = shared
         if line_v[first] - line_v[low] < params["bp_plan_min_drop"]:
             continue
+        local = {}
+        for stretch in shared["bp_zone_local"]:
+            if float(stretch[0]) <= float(line_s[low]) <= float(stretch[1]):
+                local = dict((str(a), b) for a, b in stretch[2])
+                params = dict(shared)
+                params.update(local)
+                break
         v = float(line_v[low])
-        speeds, pedal, scrubs = [v], [0.0], [0.0]
+        speeds, pedal, scrubs, hands = [v], [0.0], [0.0], [0.0]
         k, length, before = low, 0.0, 0.0
         while length < params["bp_max_zone_m"] and (k > 0 or not is_open):
             j = (k - 1) % n
@@ -499,9 +581,20 @@ def plan_envelopes(line_v, line_s, curvature, params, is_open=False):
             before += ds / max(v, 1.0)
             slide = params["bp_slip_per_accel"] * sideways + params["bp_slip_cubic"] * sideways ** 3
             scrub = params["bp_scrub_share"] * sideways * math.tan(min(slide, 0.6))
+            hand = False
+            flags = params["bp_hb_flags"]
+            if flags and len(flags) == n:
+                hand = flags[j] > 0.5
+            elif params["bp_hb"] and v >= params["bp_hb_min_speed"]:
+                look = max(1, int(round(v * params["bp_hb_look_s"] / max(ds, 1e-6))))
+                bend = max(abs(float(curvature[min(n - 1, j + m) if is_open else (j + m) % n])) for m in range(look + 1))
+                hand = v * v * bend < params["bp_hb_lat"]
+            if hand:
+                allowed = max(allowed, params["bp_usage"] * _lookup(v, params["bp_hb_v"], params["bp_hb_decel"]))
+                allowed = min(allowed, params["bp_release_decel"] * math.exp(min(before / max(params["bp_release_s"], 1e-3), 20.0)))
             latest = math.sqrt(v * v + 2.0 * max(allowed + scrub, 0.0) * ds)
             inside = first <= j < low
-            if inside and line_v[j] < latest:
+            if inside and line_v[j] < latest and not hand and not ((params["bp_hb"] or params["bp_hb_flags"]) and line_v[j] < v):
                 # the plan asks for less than the car may do here: follow the plan
                 new = float(line_v[j])
                 pedal.append(max(0.0, (new * new - v * v) / (2.0 * max(ds, 1e-6)) - scrub))
@@ -511,15 +604,20 @@ def plan_envelopes(line_v, line_s, curvature, params, is_open=False):
             v = new
             speeds.append(v)
             scrubs.append(scrub)
+            hands.append(1.0 if hand else 0.0)
             k = j
             length += ds
             if not inside and (v > line_v[j] + params["bp_plan_margin"] or v > 90.0):
-                break
+                # with the hand brake the envelope may start above the plan: keep the zone going back far enough
+                # that the plan-following speed controller never brakes for this stop on its own
+                if not ((params["bp_hb"] or params["bp_hb_flags"]) and (float(line_s[first]) - float(line_s[j])) % total < params["bp_zone_before_m"]):
+                    break
         speeds.reverse()
         pedal.reverse()
         scrubs.reverse()
-        zones.append({"start": k, "end": low, "speed": float(line_v[low]), "v": np.array(speeds), "pedal": np.array(pedal), "scrub": np.array(scrubs),
-                      "count": len(speeds)})
+        hands.reverse()
+        zones.append({"hand": np.array(hands), "start": k, "end": low, "speed": float(line_v[low]), "v": np.array(speeds), "pedal": np.array(pedal), "scrub": np.array(scrubs),
+                      "count": len(speeds), "local": local})
     return zones
 
 
@@ -532,9 +630,12 @@ def brake_to_point(line_xy, line_v, line_s, idx, speed, params, state, yaw=None)
     now. Beyond the point the envelope needs no pedal, so the release also comes a lead time early and the
     deceleration has died away at the point."""
     n = len(line_s)
-    key = (n, float(line_s[-1]), float(line_v[n // 3]), tuple(tuple(p) for p in params["brake_points"]), params["bp_usage"],
+    key = (n, float(line_s[-1]), float(line_v[n // 3]), float(np.sum(line_v)), tuple(tuple(p) for p in params["brake_points"]), params["bp_usage"],
            params["bp_slip_limit_deg"], params["bp_scrub_share"], params["bp_turn_lead_s"], params["bp_circle_accel"], params["bp_release_decel"], params["bp_release_s"],
-           params["bp_follow_plan"], params["bp_plan_min_drop"], params["bp_plan_margin"])       # (bp_scrub_feedback acts at run time only)
+           params["bp_follow_plan"], params["bp_plan_min_drop"], params["bp_plan_margin"], params["bp_hb"], params["bp_hb_lat"], params["bp_hb_look_s"],
+           params["bp_hb_min_speed"], tuple(params["bp_hb_v"]), tuple(params["bp_hb_decel"]), len(params["bp_hb_flags"]),
+           float(sum(params["bp_hb_flags"])),
+           tuple((float(a), float(b), tuple(tuple(x) for x in c)) for a, b, c in params["bp_zone_local"]))       # (bp_scrub_feedback acts at run time only)
     cached = state.get("bp")
     if cached is None or cached[0] != key:
         _, curvature = line_geometry(line_xy[:, 0], line_xy[:, 1], params["bp_curvature_smooth_m"])
@@ -563,6 +664,9 @@ def brake_to_point(line_xy, line_v, line_s, idx, speed, params, state, yaw=None)
     if zone is None:
         state.pop("bp_braking", None)
         return None
+    if zone.get("local"):
+        params = dict(params)
+        params.update(zone["local"])
     total = float(line_s[-1] + (line_s[1] - line_s[0]))
     spacing = total / n
     last = zone["count"] - 1
@@ -579,13 +683,27 @@ def brake_to_point(line_xy, line_v, line_s, idx, speed, params, state, yaw=None)
         if any(float(w[0]) <= here_s <= float(w[1]) for w in params["bp_scrub_windows"]):
             lead_on = float(params["bp_window_lead_on_s"]) or lead_on
             lead_off = float(params["bp_window_lead_off_s"]) or lead_off
+    hand_zone = bool(params["bp_hb"] or params["bp_hb_flags"]) and "hand" in zone and bool(zone["hand"].any())
+    if hand_zone and offset <= float(np.nonzero(zone["hand"] > 0.5)[0][-1]):
+        lead_on = min(lead_on, float(params["bp_hb_lead_on_s"]))     # up to the end of the hand-brake stretch
     on_at = offset + speed * lead_on / spacing
     off_at = offset + speed * lead_off / spacing
     braking = state.get("bp_braking")            # [zone number, accumulated correction, deceleration last asked for] once braking has begun
     if braking is not None and braking[0] != number:
         braking = None
+    first_share, first_gap = 1.0, 0.0            # share of this step the braking applies (bp_substep)
     if braking is None and speed >= read("v", on_at, zone["speed"]):
         braking = [number, 0.0, -accel]
+    elif braking is None and params["bp_substep"]:
+        dt = float(params["bp_dt_s"])
+        gap_now = speed - read("v", on_at, zone["speed"])
+        speed_next = speed + accel * dt
+        gap_next = speed_next - read("v", on_at + speed * dt / spacing + accel * dt * lead_on / spacing, zone["speed"])
+        if gap_next >= 0.0 > gap_now:
+            share = 1.0 - (-gap_now) / max(gap_next - gap_now, 1e-6)    # share of the step after the crossing
+            braking = [number, 0.0, -accel]
+            first_share = share
+            first_gap = gap_now
     suffered = 0.0                               # cornering scrub now, from the turning the car is doing
     feedback = float(params["bp_scrub_feedback"])
     windows = params["bp_scrub_windows"]
@@ -625,6 +743,8 @@ def brake_to_point(line_xy, line_v, line_s, idx, speed, params, state, yaw=None)
         state["bp_braking"] = braking
         ahead = min(read("pedal", on_at, 0.0), read("pedal", off_at, 0.0))
         wanted = ahead + float(params["bp_kp"]) * error + braking[1]
+        if first_share < 1.0:
+            wanted = first_share * wanted + (1.0 - first_share) * float(params["bp_kp"]) * first_gap
         if error <= float(params["bp_scrub_error_max"]) or not params["bp_scrub_under_only"]:
             wanted -= feedback * max(0.0, suffered - read("scrub", on_at, 0.0))
         # the correction may use the reserve the envelope left (bp_usage), no more: braking harder than
@@ -636,6 +756,12 @@ def brake_to_point(line_xy, line_v, line_s, idx, speed, params, state, yaw=None)
         if turning is not None and params["bp_measured_limit"] > 0.0:
             wanted = min(wanted, params["bp_measured_limit"] * stable_decel(speed, turning, params))
         braking[2] = wanted
+    if (braking is not None and hand_zone and speed >= params["bp_hb_min_speed"] and wanted >= params["bp_hb_min_decel"]
+            and zone["hand"][min(int(offset), last)] > 0.5 and zone["hand"][min(int(math.ceil(off_at)), last)] > 0.5
+            and (turning is None or turning < (params["bp_hb_veto_lat"] if params["bp_hb_flags"] else params["bp_hb_lat"]))
+            and abs(float(state.get("bp_slide", 0.0))) < math.radians(float(params["bp_hb_veto_slide_deg"]))):
+        state["bp_hand"] = 1.0
+        return 0.0, float(params["bp_hb_brake"])
     throttle, brake = pedals_for_decel(speed, wanted, params)
     if no_brake > 0.0 and brake > 0.0 and turning is not None and turning >= no_brake:
         brake = 0.0
@@ -821,7 +947,33 @@ def _predictive_correction(line_xy, line_s, heading, curvature, idx, along, pos_
             den += gain * gain
     if den <= 1e-12:
         return 0.0
-    return -num / (den * (1.0 + params["mpc_regular"]) + 1e-9)
+    correction = -num / (den * (1.0 + params["mpc_regular"]) + params["mpc_regular_abs"] + 1e-9)
+    clip = float(params["mpc_correction_clip"])
+    if clip > 0.0:
+        correction = min(clip, max(-clip, correction))
+    return correction
+
+
+def steering_params(here, params, state):
+    # type: (float, Dict[str, object], Dict[str, object]) -> Dict[str, object]
+    """params with the mpc_global / mpc_local steering settings for this place (cached in state)."""
+    which = -1
+    for k, stretch in enumerate(params["mpc_local"]):
+        if float(stretch[0]) <= here <= float(stretch[1]):
+            which = k
+            break
+    cache = state.get("mpc_params")
+    if cache is None or cache[0] is not params:
+        cache = (params, {})
+        state["mpc_params"] = cache
+    out = cache[1].get(which)
+    if out is None:
+        out = dict(params)
+        out.update(dict(params["mpc_global"]))
+        if which >= 0:
+            out.update(dict(params["mpc_local"][which][2]))
+        cache[1][which] = out
+    return out
 
 
 def model_steer(line_xy, line_s, idx, pos_xy, yaw, speed, course, params, state):
@@ -853,6 +1005,7 @@ def model_steer(line_xy, line_s, idx, pos_xy, yaw, speed, course, params, state)
     else:
         state["applied"] = 0.0
         state["pending"] = []
+        state["steer_integral"] = 0.0
     state["previous"] = (float(yaw), float(pos_xy[0]), float(pos_xy[1]), float(speed),
                          previous_rate if previous_rate is not None else yaw_rate)
     applied = float(state.get("applied", 0.0))
@@ -874,6 +1027,16 @@ def model_steer(line_xy, line_s, idx, pos_xy, yaw, speed, course, params, state)
 
     if params["steer_mode"] >= 2 and yaw_rate is not None and speed > 5.0:
         wheel = wheel_for_curvature(ff_curvature, speed, params)
+        if params["mpc_integral"] > 0.0:
+            side = -rel_x * ty + rel_y * tx                  # positive = car left of the line
+            held = float(state.get("steer_integral", 0.0))
+            if speed >= params["mpc_integral_min_speed"]:
+                held += (-params["mpc_integral"] * side - held / max(params["mpc_integral_leak_s"], dt)) * dt
+                held = min(params["mpc_integral_max"], max(-params["mpc_integral_max"], held))
+            else:
+                held = 0.0
+            state["steer_integral"] = held
+            wheel += held
         wheel += _predictive_correction(line_xy, line_s, heading, curvature, idx, along, pos_xy, yaw, speed, course,
                                         yaw_rate, applied, lead_m, params, pending, is_open, accel)
     else:
@@ -938,6 +1101,62 @@ def lines_match(center_xy, waypoints_xy, tolerance=0.1):
     return bool(np.linalg.norm(center_xy - waypoints_xy, axis=1).max() <= tolerance)
 
 
+def line_fingerprint(line_x, line_y):
+    # type: (np.ndarray, np.ndarray) -> str
+    """First 16 hex digits of the MD5 of the line's x and y values (float64): identifies a line exactly."""
+    data = np.ascontiguousarray(np.asarray(line_x, dtype=np.float64)).tobytes() + np.ascontiguousarray(np.asarray(line_y, dtype=np.float64)).tobytes()
+    return hashlib.md5(data).hexdigest()[:16]
+
+
+def grip_check(line_s, idx, yaw, speed, course, params, state, line_xy=None):
+    # type: (np.ndarray, int, float, float, Optional[float], Dict[str, object], Dict[str, object], Optional[np.ndarray]) -> Dict[str, object]
+    """The params to brake with from now on (see bp_gc_ in DEFAULT_PARAMS); records the first lap's slide."""
+    n = len(line_s)
+    here = float(line_s[idx])
+    seen = state.get("gc_yaw")
+    state["gc_yaw"] = (float(yaw), int(idx))
+    decided = state.get("gc_fast")
+    if decided is None:
+        turning = None
+        if seen is not None and (idx - seen[1]) % n < 20:
+            turning = abs(speed * wrap_angle(float(yaw) - seen[0]) / float(params["bp_dt_s"]))
+        p95 = params["bp_gc_stat"] == "p95"
+        if turning is not None and course is not None and (turning >= float(params["bp_gc_min_lat"])
+                                                           or (p95 and speed >= float(params["bp_gc_min_speed"]))):
+            for k, w in enumerate(params["bp_gc_windows"]):
+                if float(w[0]) <= here <= float(w[1]):
+                    state.setdefault("gc_samples", {}).setdefault(k, []).append(abs(math.degrees(wrap_angle(float(course) - float(yaw)))))
+        if float(params["bp_gc_decide_s"]) <= here <= float(params["bp_gc_decide_s"]) + 300.0:
+            samples = state.get("gc_samples", {})
+            pick = (lambda a: float(np.percentile(a, 95))) if params["bp_gc_stat"] == "p95" else (lambda a: float(np.median(a)))
+            medians = [pick(samples[k]) for k in range(len(params["bp_gc_windows"]))
+                       if len(samples.get(k, ())) >= int(params["bp_gc_min_samples"])]
+            ok = len(medians) == len(params["bp_gc_windows"])
+            state["gc_score"] = float(np.mean(medians)) if ok else float("nan")
+            threshold = float(params["bp_gc_slide_deg"])
+            if params["bp_gc_lines"]:
+                threshold = -1.0
+                mark = line_fingerprint(line_xy[:, 0], line_xy[:, 1]) if line_xy is not None else ""
+                state["gc_line"] = mark
+                for key, value in params["bp_gc_lines"]:
+                    if str(key) == mark:
+                        threshold = float(value)
+            state["gc_threshold"] = threshold
+            decided = bool(ok and state["gc_score"] < threshold)        # at or above the threshold: never fast
+            state["gc_fast"] = decided
+            state.pop("gc_samples", None)
+    elif decided and here < float(params["bp_gc_decide_s"]) - 1000.0:
+        decided = False                         # respawned: back to the reserve for the rest of the race
+        state["gc_fast"] = False
+    if not decided:
+        return params
+    fast = state.get("gc_params")
+    if fast is None or fast[0] is not params:
+        fast = (params, dict(params, bp_zone_local=params["bp_gc_fast_local"]))
+        state["gc_params"] = fast
+    return fast[1]
+
+
 def compute_control(line_x, line_y, line_v, line_s, pos_xy, yaw, speed, hint, params, course=None, state=None):
     # type: (np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float, int, Dict[str, float], Optional[float], Optional[Dict[str, object]]) -> Tuple[Dict[str, object], int]
     """One control step. Returns (control dict for apply_action, index on the line).
@@ -950,6 +1169,12 @@ def compute_control(line_x, line_y, line_v, line_s, pos_xy, yaw, speed, hint, pa
     computed from it instead of from the heading, which compensates for sliding.
     """
     n = len(line_x)
+    if state is not None and state.get("gc_fast") and len(params.get("bp_gc_fast_v", ())) == n:
+        fast_v = state.get("gc_fast_v")
+        if fast_v is None:
+            fast_v = np.asarray(params["bp_gc_fast_v"], dtype=float)
+            state["gc_fast_v"] = fast_v
+        line_v = fast_v                          # the fast speed plan (see bp_gc_fast_v)
     line_xy = np.stack([line_x, line_y], axis=1)
     pos_xy = np.asarray(pos_xy, dtype=float)[:2]
     speed = max(float(speed), 0.0)
@@ -986,7 +1211,10 @@ def compute_control(line_x, line_y, line_v, line_s, pos_xy, yaw, speed, hint, pa
             extra = min(params["crosstrack_max_rad"], max(-params["crosstrack_max_rad"], extra))
             steer = float(min(1.0, max(-1.0, steer + extra / params["max_steer_rad"])))
     if params.get("steer_mode", 0) and not facing_away and n >= 16:
-        steer = model_steer(line_xy, line_s, idx, pos_xy, yaw, speed, course, params, state if state is not None else {})
+        steer_params = params
+        if params.get("mpc_global") or params.get("mpc_local"):
+            steer_params = steering_params(float(line_s[idx]), params, state if state is not None else {})
+        steer = model_steer(line_xy, line_s, idx, pos_xy, yaw, speed, course, steer_params, state if state is not None else {})
     elif state is not None:
         state.pop("previous", None)       # the model-based law must not difference across steps it did not see
 
@@ -1026,16 +1254,23 @@ def compute_control(line_x, line_y, line_v, line_s, pos_xy, yaw, speed, hint, pa
             hold = min(0.95, params["hold_throttle0"] + params["hold_throttle_slope"] * speed)
             floor = params["floor_fraction"] * hold * min(1.0, sideways_planned / params["floor_full_at_accel"])
     throttle, brake = speed_command(speed, target_speed, params, planned_accel, drag, floor)
+    if params.get("bp_gc_windows") and state is not None:
+        params = grip_check(line_s, idx, yaw, speed, course, params, state, line_xy)
+    hand_brake = 0.0
     if (params.get("brake_points") or params.get("bp_follow_plan")) and not facing_away and n >= 16:
+        if state is not None:
+            state["bp_hand"] = 0.0
+            state["bp_slide"] = wrap_angle(float(course) - float(yaw)) if course is not None and speed > 5.0 else 0.0
         zone_pedals = brake_to_point(line_xy, line_v, line_s, idx, speed, params, state if state is not None else {}, yaw)
         if zone_pedals is not None:
             throttle, brake = zone_pedals
+            hand_brake = float(state.get("bp_hand", 0.0)) if state is not None else 0.0
 
     control = {
         "throttle": float(throttle),
         "steer": float(steer),
         "brake": float(brake),
-        "hand_brake": 0.0,
+        "hand_brake": hand_brake,
         "reverse": 0,
         "target_gear": 0,
     }
@@ -1059,3 +1294,59 @@ DEFAULT_PARAMS.update({'bp_follow_plan': 1, 'bp_slip_limit_deg': 24.0, 'bp_turn_
 # (differently on every pass). Starting the brake earlier and building the braking envelope on 92% of
 # the available braking leaves the law something in hand to catch up a late start.
 DEFAULT_PARAMS.update({'bp_lead_on_s': 0.25, 'bp_usage': 0.92})
+
+
+# Braking reserve only where it is needed (5 Dec 2026). Entry 6 overshot its plan by 2 to 4 m/s at the big
+# stops, but it only came near a wall at the first and second chicanes (and the stops before the Lesmos).
+# At the stop before the Ascari (about 4,078 m) and the last corner (about 5,511 m), entry 6 kept 0.31 m or more at
+# every friction tested, so there the reserve is dropped and entry 6's settings return.
+DEFAULT_PARAMS.update({'bp_zone_local': (
+    (4038.0, 4118.0, (('bp_usage', 1.0), ('bp_lead_on_s', 0.15))), (9636.0, 9716.0, (('bp_usage', 1.0), ('bp_lead_on_s', 0.15))),
+    (15234.0, 15314.0, (('bp_usage', 1.0), ('bp_lead_on_s', 0.15))), (5471.0, 5551.0, (('bp_usage', 1.0), ('bp_lead_on_s', 0.15))),
+    (11069.0, 11149.0, (('bp_usage', 1.0), ('bp_lead_on_s', 0.15))), (16667.0, 16747.0, (('bp_usage', 1.0), ('bp_lead_on_s', 0.15))))})
+
+
+# Grip check (5 Dec 2026). The first lap is driven with the reserve. Its slide angle in the first chicane and the
+# Lesmo approach (880-1,150 m and 1,300-1,560 m) tells normal grip (real runs at our grip: 12.2 to 12.6 degrees,
+# mean of the two medians) from 3% less (13.3 to 14.4) and 5% less (15.1 to 16.0). At our grip, laps 2 and 3 then
+# brake as entry 6 did (lead 0.15 s, envelope on all of the braking); otherwise the reserve stays.
+_E6 = (('bp_usage', 1.0), ('bp_lead_on_s', 0.15))
+DEFAULT_PARAMS.update({'bp_gc_windows': ((880.0, 1150.0), (1300.0, 1560.0)), 'bp_gc_slide_deg': 12.8, 'bp_gc_decide_s': 5800.0,
+                       'bp_gc_fast_local': DEFAULT_PARAMS['bp_zone_local'] + ((5800.0, 17000.0, _E6),)})
+
+
+# K1 (6 Dec 2026): candidate P3's braking (coopt, roarcompete2026 0cceb09: lead and envelope share per zone, on the
+# L19 line) ported onto bp_zone_local (bit-identical in the rig), plus:
+# - the sub-step brake onset at the first chicane only (zone ending about 1,051 m of each lap): real runs showed that
+#   braking one control step later there gives +1.3-1.6 m/s at release and +10-17 deg of slide;
+# - the steering fix (insight4): the predictive correction cannot explode when the model's tyres saturate.
+_CH = (('bp_lead_on_s', 0.1), ('bp_usage', 0.96), ('bp_substep', 1))
+DEFAULT_PARAMS.update({'bp_zone_local': (
+    (900.0, 1150.0, _CH), (6497.85, 6747.85, _CH), (12095.7, 12345.7, _CH),
+    (1400.0, 1560.0, (('bp_lead_on_s', 0.1), ('bp_usage', 0.88))), (6997.85, 7157.85, (('bp_lead_on_s', 0.1), ('bp_usage', 0.88))),
+    (12595.7, 12755.7, (('bp_lead_on_s', 0.1), ('bp_usage', 0.88))),
+    (1700.0, 1900.0, (('bp_lead_on_s', 0.2), ('bp_usage', 0.88))), (7297.85, 7497.85, (('bp_lead_on_s', 0.2), ('bp_usage', 0.88))),
+    (12895.7, 13095.7, (('bp_lead_on_s', 0.2), ('bp_usage', 0.88))),
+    (2700.0, 3050.0, (('bp_lead_on_s', 0.2), ('bp_usage', 0.96))), (8297.85, 8647.85, (('bp_lead_on_s', 0.2), ('bp_usage', 0.96))),
+    (13895.7, 14245.7, (('bp_lead_on_s', 0.2), ('bp_usage', 0.96))),
+    (3950.0, 4150.0, (('bp_lead_on_s', 0.15), ('bp_usage', 0.88))), (9547.85, 9747.85, (('bp_lead_on_s', 0.15), ('bp_usage', 0.88))),
+    (15145.7, 15345.7, (('bp_lead_on_s', 0.15), ('bp_usage', 0.88))),
+    (5400.0, 5620.0, (('bp_lead_on_s', 0.1), ('bp_usage', 0.96))), (10997.85, 11217.85, (('bp_lead_on_s', 0.1), ('bp_usage', 0.96))),
+    (16595.7, 16815.7, (('bp_lead_on_s', 0.1), ('bp_usage', 0.96)))),
+    'bp_gc_windows': (), 'mpc_regular_abs': 0.1, 'mpc_correction_clip': 0.35})
+
+
+# V (Push 2, 6 Dec 2026): entry 9 (K5) plus a grip-gated fast speed plan. Lap 1 is exactly K5. At the lap-1 check
+# (95th percentile of the slide in 1,350-1,560 m; real K5 with the 5 ms sleep reads 25.04 at our grip, 25.99 at 0.99,
+# 27.53 at 0.98) a score under 25.5 switches laps 2-3 to the line file's v_fast (bound's full-grip plan, built for
+# these zones only); otherwise the race stays exactly K5. Braking settings are K5's in both modes.
+DEFAULT_PARAMS.update({'bp_gc_windows': ((1350.0, 1560.0),), 'bp_gc_stat': 'p95',
+                       'bp_gc_lines': (('9fddaa361a0fc250', 25.5),),
+                       'bp_gc_fast_local': DEFAULT_PARAMS['bp_zone_local']})
+
+
+# VBE (Push 3, 8 Dec 2026): entry 10 with the grip decision taken right after its window (1,570 m instead of 5,800 m),
+# so that lap 1 also drives the fast plan from the second right-hander on. The line file's v_fast now carries
+# v_fast B in lap 1 too (zones from 1,612 m). Window, statistic and threshold are entry 10's, so the score is the same;
+# a reduced-grip car (score at or above the threshold) is never switched and drives entry 10 command for command.
+DEFAULT_PARAMS.update({'bp_gc_decide_s': 1570.0})

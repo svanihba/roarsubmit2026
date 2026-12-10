@@ -3,6 +3,7 @@ Competition instructions:
 Please do not change anything else but fill out the to-do sections.
 """
 
+import asyncio
 import os
 from typing import List, Tuple, Dict, Optional
 import roar_py_interface
@@ -10,7 +11,8 @@ import numpy as np
 
 import driver_core
 
-LOG_COLUMNS = ["t_step", "x", "y", "yaw", "speed", "target_speed", "idx", "throttle", "brake", "steer"]
+LOG_COLUMNS = ["t_step", "x", "y", "yaw", "speed", "target_speed", "idx", "throttle", "brake", "steer",
+               "gc_score", "gc_fast", "gc_step"]      # grip check (driver_core.grip_check): empty until it has decided
 
 def normalize_rad(rad : float):
     return (rad + np.pi) % (2 * np.pi) - np.pi
@@ -59,6 +61,12 @@ class RoarCompetitionSolution:
             self.line_v = np.asarray(line["v"], dtype=float)
             self.line_s = np.asarray(line["s"], dtype=float)
             self.line_center = np.stack([line["center_x"], line["center_y"]], axis=1)
+            if "v_fast" in line.files and len(line["v_fast"]) == len(self.line_s):
+                # the speed plan used once the grip check has chosen the fast settings (bp_gc_fast_v)
+                self.params["bp_gc_fast_v"] = tuple(float(v) for v in line["v_fast"])
+            if "hand" in line.files and len(line["hand"]) == len(self.line_s):
+                # where the plan brakes with the hand brake (see bp_hb_flags in driver_core.DEFAULT_PARAMS)
+                self.params["bp_hb_flags"] = tuple(float(f) for f in line["hand"])
             self.line_loaded = True
         except Exception:
             pass
@@ -166,6 +174,8 @@ class RoarCompetitionSolution:
             self.log_path = None  # logging is a convenience; never let it stop the car
         self.step_count += 1
         await self.vehicle.apply_action(control)
+        # insight4 probe: let the control reach the simulator before the runner's tick (late-command test)
+        await asyncio.sleep(0.005)
         return control
 
     def _launch_reverse(self, vehicle_location, speed) -> bool:
@@ -256,6 +266,12 @@ class RoarCompetitionSolution:
             self.step_count, float(vehicle_location[0]), float(vehicle_location[1]), float(vehicle_rotation[2]),
             speed, target, idx, control["throttle"], control["brake"], control["steer"],
         ]
+        state = self.steer_state
+        if "gc_fast" in state and "gc_step" not in state:
+            state["gc_step"] = self.step_count              # logging only: the step the grip check decided at
+        decided = "gc_fast" in state
+        row += [float(state.get("gc_score", float("nan"))) if decided else "", (1 if state["gc_fast"] else 0) if decided else "",
+                state.get("gc_step", "")]
         new_file = self.step_count == 0
         with open(self.log_path, "w" if new_file else "a") as f:
             if new_file:
